@@ -11,7 +11,7 @@
 #include <set>
 #include "motorcycle.h"
 #include "metriko/hmesh/hmloc.h"
-#include "metriko/hmesh/utilities.h"
+#include "metriko/hmesh/hmloc.h"
 
 namespace metriko {
 struct Emesh;
@@ -174,7 +174,20 @@ struct Emesh {
             for (int i = 0; i < n; ++i) nxid[thalfs[out[i]].twid] = out[(i - 1 + n) % n];
         }
 
-        // 3: trace every tquad along nxid. a side is a run of thalfs on one curve
+        // 3: trace every tquad along nxid. a side is a run of thalfs on one curve; at a singularity every corner is
+        //    one (the separatrices leave it a quarter turn apart), also where the patch folds back along one curve
+        //    around a cone of a single quarter turn
+        // a then b run straight on only as consecutive segments of one curve: a curve crashing into itself is the
+        //    same curve on both sides of its t-junction, and turns there
+        auto straight = [&](int a, int b) {
+            const Ehalf& A = thalfs[a];
+            const Ehalf& B = thalfs[b];
+            if (crv[A.teid] != crv[B.teid] || A.cano != B.cano) return false;
+            const int ea = A.cano ? sg_end[A.teid]->this_id : sg_bgn[A.teid]->this_id; // the segment of a at the node
+            const int eb = B.cano ? sg_bgn[B.teid]->this_id : sg_end[B.teid]->this_id; // the segment of b at the node
+            return A.cano ? eb == ea + 1 : eb == ea - 1;
+        };
+        auto turns = [&](int a, int b) { return !straight(a, b) || is_fixed(thalfs[a].nid_to()); };
         vec visited(thalfs.size(), false);
         for (int i = 0; i < thalfs.size(); ++i) {
             if (visited[i]) continue;
@@ -187,21 +200,19 @@ struct Emesh {
                 tq.data.emplace_back(thid, side);
                 visited[thid] = true;
                 const int next = nxid[thid];
-                if (crv[thalfs[thid].teid] != crv[thalfs[next].teid]) side = (side + 1) % 4;
+                if (turns(thid, next)) side = (side + 1) % 4;
                 thid = next;
             } while (thid != i);
 
             // the walk started inside a side: rotate so that every side is one contiguous run, then renumber
-            if (crv[thalfs[tq.data.front().thid].teid] == crv[thalfs[tq.data.back().thid].teid]) {
+            if (!turns(tq.data.back().thid, tq.data.front().thid)) {
                 const int f = tq.data.front().side;
                 const int n = rg::distance(tq.data | vw::take_while([=](const Edata& d) { return d.side == f; }));
                 rg::rotate(tq.data, tq.data.begin() + n);
                 int s = 0;
-                int c = crv[thalfs[tq.data.front().thid].teid];
-                for (Edata& d: tq.data) {
-                    if (crv[thalfs[d.thid].teid] != c) s = (s + 1) % 4;
-                    d.side = s;
-                    c = crv[thalfs[d.thid].teid];
+                for (size_t k = 0; k < tq.data.size(); ++k) {
+                    if (k > 0 && turns(tq.data[k - 1].thid, tq.data[k].thid)) s = (s + 1) % 4;
+                    tq.data[k].side = s;
                 }
             }
             for (const Edata& d: tq.data) thalfs[d.thid].tqid = tq.id;

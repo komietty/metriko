@@ -10,14 +10,11 @@
 #include <map>
 #include <print>
 #include "common.h"
-#include "metriko/hmesh/utilities.h"
+#include "metriko/hmesh/hmloc.h"
 
 namespace metriko::qex {
-    // sign of orientation with the global tolerance
-    inline int orient_sign(const complex a, const complex b, const complex c) {
-        double o = orientation(a, b, c);
-        return o > EPS ? 1 : o < -EPS ? -1 : 0;
-    }
+    // exact: after the consistent truncation the predicates agree in every chart (ebke et al. 2013, sec. 4)
+    inline int orient_sign(const complex a, const complex b, const complex c) { return orient2d(a, b, c); }
 
     // closed point-in-triangle test (points on an edge or a vertex count as inside)
     inline bool is_inside_face_closed(const Face f, const complex p) {
@@ -32,11 +29,13 @@ namespace metriko::qex {
     // does the closed segment [p,q] meet the half-open segment (a,b]?
     inline bool meets_half_open(const complex a, const complex b, const complex p, const complex q) {
         const int op = orient_sign(a, b, p), oq = orient_sign(a, b, q);
-        if (op == 0 && oq == 0) {// collinear: overlap along the line
-            double L2 = std::norm(b - a);
-            auto t = [&](const complex x) { return ((x - a) * std::conj(b - a)).real() / L2; };
-            double t0 = std::min(t(p), t(q)), t1 = std::max(t(p), t(q));
-            return t1 > EPS && t0 <= 1 + EPS;
+        if (op == 0 && oq == 0) { // collinear: overlap along an axis where a and b differ
+            const bool ax = a.real() != b.real();
+            auto co = [&](const complex x) { return ax ? x.real() : x.imag(); };
+            const double s = co(b) > co(a) ? 1 : -1;
+            auto t_pos = [&](const complex x) { return (co(x) - co(a)) * s > 0; };  // beyond a
+            auto t_le1 = [&](const complex x) { return (co(x) - co(b)) * s <= 0; }; // not beyond b
+            return (t_pos(p) || t_pos(q)) && (t_le1(p) || t_le1(q));
         }
         if (op * oq > 0) return false; // p and q strictly on one side of the ray line
         int oa = orient_sign(p, q, a);
@@ -44,18 +43,6 @@ namespace metriko::qex {
         if (oa * ob > 0)        return false; // a and b strictly on one side of the edge line
         if (oa == 0 && ob != 0) return false; // the only contact is the excluded point a
         return true;
-    }
-
-    // p's outgoing direction is the reverse of the ray (a, d) traced in face f, compared in 3d so that
-    // ports living in a neighbouring chart can be matched without accumulating transitions
-    inline bool is_reverse_port(const Hmesh &hm, const complex a, const complex d, const Face f, const Qport &p) {
-        Row3d pb1 = f.uv2pos(a);
-        Row3d pb2 = f.uv2pos(a + d);
-        Row3d pa1 = hm.faces[p.fid].uv2pos(p.uv);
-        Row3d pa2 = hm.faces[p.fid].uv2pos(p.uv + p.dir);
-        Row3d da = (pa2 - pa1).normalized();
-        Row3d db = (pb2 - pb1).normalized();
-        return std::abs(1. + da.dot(db)) < 1e-7;
     }
 
     // PICK_NEXT_EDGE of Ebke et al. 2013 (Alg. 5): the edge of f other than the one entered through that
@@ -114,26 +101,36 @@ namespace metriko::qex {
                 Face f = hm.faces[fid];
 
                 if (is_inside_face_closed(f, b)) {
-                    // the target grid point lies in the closure of f: find its q-vertex (vertex, edge, then face)
+                    // the target grid point lies in the closure of f: a port at b pointing back along -d, read in
+                    // the chart of its own face (vertex, edge, then face q-vertices)
                     Qport* hit = nullptr;
                     for (Half h: f.adjHalfs()) {
-                        if (std::abs(h.cr_t().uv() - b) >= EPS || !byV.contains(h.tail().id)) continue;
-                        for (Qport* p: byV[h.tail().id])
-                            if (!p->isConnected && p != &pfr && is_reverse_port(hm, a, d, f, *p)) { hit = p; break; }
+                        if (h.cr_t().uv() != b || !byV.contains(h.tail().id)) continue;
+                        complex R = 1; // the rotation from the chart of f to the one of g
+                        for (Half g: h.tail().adjHalfs(h)) {
+                            if (g != h) R = heR(g.twin().id) * R;
+                            for (Qport* p: byV[h.tail().id])
+                                if (!p->isConnected && p != &pfr && p->fid == g.face().id && p->dir == -(R * d)) { hit = p; break; }
+                            if (hit) break;
+                        }
                         if (hit) break;
                     }
                     if (!hit) {
-                        Row3d pb = f.uv2pos(b);
                         for (Half h: f.adjHalfs()) {
                             if (orient_sign(h.cr_t().uv(), h.cr_h().uv(), b) != 0 || !byE.contains(h.edge().id)) continue;
-                            for (Qport* p: byE[h.edge().id])
-                                if (!p->isConnected && p != &pfr && (p->pos - pb).norm() < 1e-6 && is_reverse_port(hm, a, d, f, *p)) { hit = p; break; }
+                            for (Qport* p: byE[h.edge().id]) {
+                                if (p->isConnected || p == &pfr) continue;
+                                const bool own = p->fid == f.id;
+                                const complex pb = own ? b : heR(h.id) * b + heT(h.id);
+                                const complex pd = own ? -d : -(heR(h.id) * d);
+                                if (p->uv == pb && p->dir == pd) { hit = p; break; }
+                            }
                             if (hit) break;
                         }
                     }
                     if (!hit && byF.contains(fid)) {
                         for (Qport* p: byF[fid])
-                            if (!p->isConnected && p != &pfr && std::abs(p->uv - b) < EPS && std::abs(p->dir + d) < EPS) { hit = p; break; }
+                            if (!p->isConnected && p != &pfr && p->uv == b && p->dir == -d) { hit = p; break; }
                     }
                     if (hit) {
                         pfr.isConnected = true;

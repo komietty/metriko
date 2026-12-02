@@ -10,10 +10,13 @@
 #include <algorithm>
 #include "metriko/solver/levenberg_marquardt.h"
 #include "metriko/solver/sparse_solver.h"
+#include "metriko/solver/convex_qp.h"
 #include "iter_rounding_common.h"
 #include "injective_barrier.h"
 #include "iter_rounding_init.h"
 #include "iter_rounding_loop.h"
+#include "convex_orientation.h"
+#include "untangle.h"
 
 namespace metriko {
 class CholeskyWrapper {
@@ -113,9 +116,9 @@ public:
         const int nF,
         const bool seamless,
         const bool roundSeams,
-        const bool localInjectivity,
-        const bool verbose,
+        const bool locInj,
         const VecXd& intrinsicField,
+        const MatXd& cornerXY,   // per face its corners [x0 y0 x1 y1 x2 y2] in the face basis
         const std::function<bool(const VecXd& x)> &iter_cb,
         VecXd& fullx
     ) {
@@ -124,34 +127,96 @@ public:
 
         CholeskyWrapper llt_ni, llt_si;
 
-        DiagonalDamping<NI> dd_ni(localInjectivity ? 0.01 : 0);
+        DiagonalDamping<NI> dd_ni(locInj ? 0.01 : 0);
         LMSolver<CholeskyWrapper, NI, DiagonalDamping<NI> > isLM;
 
         InjectiveBarrier barrier(N, nF, intrinsicField);
 
-        NI ni(
-            G2,
-            Cfull,
-            intrinsicField,
-            fixedIdcs,
-            fixedVals,
-            weightMatrix,
-            length,
-            localInjectivity,
-            N,
-            n,
-            iter_cb,
-            &barrier
-        );
+        NI ni(G2, Cfull, intrinsicField, fixedIdcs, fixedVals, weightMatrix, length, locInj, N, n, iter_cb, &barrier);
 
         //----- Naive Solution -----//
+        if (!seamless && !locInj) { fullx = ni.x0; return true; }
+
         if (!seamless) {
-            // Either it doesn't need loc_inj or it is already loc_inj (because post_iteration has loc_inj check)
-            if (!localInjectivity || ni.post_iteration(ni.XF_Small)) { fullx = ni.x0; return true; }
+            // bommes et al. 2013, sec. 3.1 and step 1 of sec. 3.4: the poisson energy minimized under the conservative
+            // convex orientation constraints (4), with the reference triangles given by the field. x = UFull (xp + Z w)
+            const SprsD Wn = weightMatrix / VecXd(weightMatrix.diagonal()).mean();
+            SprsD constMat(fixedIdcs.size(), ni.UFull.cols());
+            igl::slice(ni.UFull, fixedIdcs, 1, constMat);
+            VecXd xp;
+            const SprsD Z = sparse_null_space(constMat, fixedVals, xp);
+            const SprsD E = ni.X2F.transpose() * Wn * ni.X2F * length;
+            const VecXd f = ni.X2F.transpose() * Wn * intrinsicField;
+            const SprsD H = (Z.transpose() * E * Z).pruned();
+            const VecXd g = Z.transpose() * (E * xp - f);
+
+            // per face the jacobian J T^-1 relative to the field, T the gradients the field asks for, as K w + k0; and
+            // the reference triangle, the corners mapped by T
+            MatXd ref(nF, 6);
+            vec<TripD> aT;
+            for (int t = 0; t < nF; ++t) {
+                Eigen::Matrix2d Tm;
+                Tm << intrinsicField(2 * N * t + 0), intrinsicField(2 * N * t + 1),
+                      intrinsicField(2 * N * t + 2), intrinsicField(2 * N * t + 3);
+                Tm /= length;
+                const Eigen::Matrix2d Ti = Tm.inverse();
+                for (int r = 0; r < 2; ++r) for (int c = 0; c < 2; ++c) for (int q = 0; q < 2; ++q)
+                    aT.emplace_back(4 * t + r + 2 * c, 2 * N * t + 2 * r + q, Ti(q, c));
+                for (int j = 0; j < 3; ++j) ref.row(t).segment<2>(2 * j) = Tm * cornerXY.row(t).segment<2>(2 * j).transpose();
+            }
+            SprsD At(4 * nF, ni.X2F.rows());
+            At.setFromTriplets(aT.begin(), aT.end());
+            const SprsD K  = (At * ni.X2F * Z).pruned();
+            const VecXd k0 = At * (ni.X2F * xp);
+            const ConvexOrientation co(ref);
+            const SprsD A = (co.L * K).pruned();
+            const VecXd b = co.rhs - co.L * k0;
+
+            // the poisson solution, written in w. it satisfies the pinned values, so Z w = XSmall - xp has an exact
+            // solution, here by the normal equations of the full column rank Z
+            Eigen::SimplicialLLT<SprsD> llt0(SprsD(Z.transpose() * Z));
+            const VecXd w0 = llt0.solve(Z.transpose() * (ni.XF_Small.head(ni.UFull.cols()) - xp));
+            VecXd w = w0;
+
+            // sec. 3.4, lazy constraints: start without conditions (4); while an inactive one is violated, add every
+            // inactive one whose normalized value is below 0.5 and solve again
+            vec<bool> active(A.rows(), false);
+            int nActive = 0;
+            bool ok = true;
+            for (;;) {
+                const VecXd r = A * w - b;
+                bool violated = false;
+                for (int i = 0; i < r.size(); ++i) if (!active[i] && r(i) < 0) violated = true;
+                if (!violated) break;
+                vec<TripD> T;
+                for (int i = 0; i < r.size(); ++i) if (!active[i] && r(i) < 0.5) { active[i] = true; ++nActive; }
+                for (int i = 0, k = 0; i < r.size(); ++i) if (active[i]) T.emplace_back(k++, i, 1.);
+                SprsD S(nActive, A.rows());
+                S.setFromTriplets(T.begin(), T.end());
+                if (!solve_convex_qp(H, g, SprsD(S * A), VecXd(S * b), w)) { ok = false; break; }
+            }
+            fullx = ni.UFull * (xp + Z * w);
+            if (ok && iter_cb(fullx)) return true;
+
+            // the conditions (4) are a conservative convexification around the field: they can exclude maps that do
+            // exist (campen et al. 2019). failing them, the poisson solution is untangled instead by the penalty
+            // method of garanzha et al. 2021 (untangle.h, with the alignment term stated there), the same seamless
+            // constraints holding through x = UFull (xp + Z w)
+            Untangle ut{K, k0, VecXd(nF), 1., 1.};
+            for (int t = 0; t < nF; ++t) {
+                const Eigen::Vector2d e1 = ref.row(t).segment<2>(2) - ref.row(t).segment<2>(0);
+                const Eigen::Vector2d e2 = ref.row(t).segment<2>(4) - ref.row(t).segment<2>(0);
+                ut.vol(t) = 0.5 * (e1.x() * e2.y() - e1.y() * e2.x());
+            }
+            w = w0;
+            const bool uok = ut.solve(w, 2000);
+            if (uok) ut.optimize(w, 200, 1e-6);
+            fullx = ni.UFull * (xp + Z * w);
+            return uok && iter_cb(fullx);
         }
 
         isLM.init(&llt_ni, &ni, &dd_ni);
-        isLM.solve(verbose);
+        isLM.solve();
 
         // todo need to assign minix!
         fullx = (ni.UExt * isLM.x).head(ni.UFull.rows());
@@ -164,19 +229,16 @@ public:
 
         bool success = true;
         bool rounded = false;
-        DiagonalDamping<SI> dd_si(localInjectivity ? 0.01 : 0);
+        DiagonalDamping<SI> dd_si(locInj ? 0.01 : 0);
         LMSolver<CholeskyWrapper, SI, DiagonalDamping<SI> > irLM;
 
         while (!si.leftIdcs.empty()) {
             if (!si.initFixedIndices()) continue;
             rounded = true;
-            dd_si.currLambda = localInjectivity ? 0.01 : 0.;
+            dd_si.currLambda = locInj ? 0.01 : 0.;
             irLM.init(&llt_si, &si, &dd_si, 100, 1e-7, 1e-7);
-            irLM.solve(verbose);
-            if (!si.post_checking(irLM.x)) {
-                success = false;
-                break;
-            }
+            irLM.solve();
+            if (!si.post_checking(irLM.x)) { success = false; break; }
         }
 
         fullx = rounded ? ni.UFull * irLM.x : ni.x0;

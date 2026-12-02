@@ -8,7 +8,7 @@
 #ifndef METRIKO_QEX_GEN_Q_PORT_H
 #define METRIKO_QEX_GEN_Q_PORT_H
 #include "common.h"
-#include "metriko/hmesh/utilities.h"
+#include "metriko/hmesh/hmloc.h"
 
 namespace metriko::qex {
     inline void generate_eqvert_qport(
@@ -26,19 +26,20 @@ namespace metriko::qex {
                 auto uv2 = c2.uv();
                 Row3d p1 = c1.pos();
                 Row3d p2 = c2.pos();
-                auto uv  = lerp(uv1, uv2, (qv.pos - p1).norm() / (p2 - p1).norm());
+                auto uv  = nearby_grid(lerp(uv1, uv2, (qv.pos - p1).norm() / (p2 - p1).norm())); // the grid point in this chart
 
                 for (int i = 0; i < 4; i++) {
                     auto d  = get_quater_rot(i);
+                    const int o = orient2d(uv1, uv2, uv + d);
 
-                    if (is_collinear(uv1, uv2, uv + d) ?
-                        !h.isCanonical() :                // if collinear, always non cano face will be skipped
-                        orientation(uv1, uv2, uv + d) < 0 // if not collinear dir must be inside face otherwise skipped
+                    if (o == 0 ?
+                        !h.isCanonical() : // if collinear, always non cano face will be skipped
+                        o < 0              // if not collinear dir must be inside face otherwise skipped
                     ) continue;
 
                     double k = std::arg(d / (uv2 - uv1)); // angle from the edge: [0, pi] in this chart
                     if (k < 0) k += TwoPI;                // exact anti-parallel may yield -pi
-                    ps.emplace_back((h.isCanonical() ? 0 : PI) + k, Qport(-1, -1, e.id, h.face().id, nearby_grid(uv), d, qv.pos));
+                    ps.emplace_back((h.isCanonical() ? 0 : PI) + k, Qport(-1, -1, e.id, h.face().id, uv, d, qv.pos));
                 }
             }
 
@@ -88,8 +89,8 @@ namespace metriko::qex {
                 auto uv3 = c.prev().uv();
                 for (int i = 0; i < 4; i++) {
                     auto d  = get_quater_rot(i);
-                    bool f1 = is_points_into(uv1, uv2, uv3, uv1 + d);
-                    bool f2 = is_collinear(uv1, uv2, uv1 + d);
+                    bool f1 = orient2d(uv1, uv2, uv1 + d) > 0 && orient2d(uv1, uv3, uv1 + d) < 0;
+                    bool f2 = orient2d(uv1, uv2, uv1 + d) == 0;
                     bool f3 = dot(uv2 - uv1, d) > 0;
                     if (f1 || (f2 && f3)) {
                         ps.emplace_back(

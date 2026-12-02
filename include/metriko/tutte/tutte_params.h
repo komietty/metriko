@@ -11,10 +11,14 @@
 #include <numeric>
 #include <unordered_set>
 #include "tutte.h"
+#include "tutte_slim.h"
 #include "metriko/tmesh/emesh.h"
 
 namespace metriko {
-inline SprsD boundary_snap_laplacian(const Hmesh &mesh) {
+// the convex combination map of tutte 1963 / floater 2003 with positive weights: kind 0 the barycentric ones of tutte,
+// 1 the inverse edge lengths, 2 floater's mean value coordinates. each makes the map one-to-one onto the convex
+// boundary in exact arithmetic
+inline SprsD boundary_snap_laplacian(const Hmesh &mesh, const int kind = 0) {
     SprsD S(mesh.nV, mesh.nV);
     vec<TripD> T;
 
@@ -23,8 +27,16 @@ inline SprsD boundary_snap_laplacian(const Hmesh &mesh) {
         else {
             double sum = 0.;
             for (Half h: v.adjHalfs()) {
-                double l = (v.pos() - h.head().pos()).norm();
-                double w = 1. / (l + 1e-12);
+                const Row3d e = h.head().pos() - v.pos();
+                double w = 1.;
+                if (kind == 1) w = 1. / (e.norm() + 1e-300);
+                if (kind == 2) { // tan(a / 2) + tan(b / 2) over |e|, a and b the angles at v on either side of e
+                    auto half_tan = [&](const Row3d& x, const Row3d& y) { const double c = std::clamp(x.normalized().dot(y.normalized()), -1., 1.); return std::sqrt((1 - c) / (1 + c)); };
+                    const Row3d p = h.next().head().pos() - v.pos();        // the next neighbour, in the face of h
+                    const Row3d q = h.twin().next().head().pos() - v.pos(); // the previous one, in the face across
+                    w = (half_tan(e, p) + half_tan(e, q)) / (e.norm() + 1e-300);
+                }
+                if (!std::isfinite(w) || w <= 0) w = 1e-300;
                 sum += w;
                 T.emplace_back(v.id, h.head().id, -w);
             }
@@ -120,9 +132,37 @@ inline SprsD embedding_tutte_for_tquad(
         dir *= complex(0, 1);
     }
 
-    Eigen::SparseLU<SprsD> lu;
-    lu.compute(boundary_snap_laplacian(Hmesh(V, F, true)));
-    MatXd uv = lu.solve(UV);
+    // the three weightings each give a one-to-one map in exact arithmetic; in floating point a narrow inlet of the
+    // patch can come out flat, so the one whose smallest triangle is the largest is kept
+    Hmesh sub(V, F, true);
+    MatXd uv;
+    double best = -std::numeric_limits<double>::infinity();
+    for (int kind = 0; kind < 3; ++kind) {
+        Eigen::SparseLU<SprsD> lu;
+        lu.compute(boundary_snap_laplacian(sub, kind));
+        if (lu.info() != Eigen::Success) continue;
+        MatXd u = lu.solve(UV);
+        double amin = std::numeric_limits<double>::infinity();
+        for (int i = 0; i < F.rows(); ++i) {
+            const complex a(u(F(i, 0), 0), u(F(i, 0), 1)), b(u(F(i, 1), 0), u(F(i, 1), 1)), c(u(F(i, 2), 0), u(F(i, 2), 1));
+            amin = std::min(amin, cross(b - a, c - a));
+        }
+        if (!u.allFinite()) continue;
+        if (amin > best) { best = amin; uv = std::move(u); }
+        if (best > 1e-9) break;
+    }
+    METRIKO_CHECK(uv.size() > 0, "no tutte map of tquad {}", tqid);
+    // the triangles of a long inlet of the patch shrink exponentially in the map, and once the patch is translated
+    // next to its neighbours they round to flat. with the patch boundary held, slim (rabinovich et al. 2017) spreads
+    // them out first, from the map untangled by garanzha et al. 2021 when it already came out flat or inverted
+    if (best < 1e-8) {
+        vec<bool> hold(sub.nV);
+        for (Vert v: sub.verts) hold[v.id] = v.isBoundary();
+        try {
+            uv = seamless_slim(sub, sub, vec(sub.nE, false), VecXi::Zero(sub.nV), uv, 100, 1e-6, &hold);
+        }
+        catch (const std::exception&) {} // the tutte map is kept
+    }
 
     SprsD uv_all(hm.nC, 2);
     vec<TripD> T;
@@ -193,19 +233,18 @@ inline void apply_transition(
     auto dir0 = uv0a - uv0;
     auto dir1 = uv1a - uv1;
 
-    for (int i = 0; i < 4; i++) {
-        auto rot = get_quater_rot(i);
-        if (abs(rot * dir1 - dir0) > 1e-5) continue;
-
-        for (SprsD::InnerIterator it(m1, 0); it; ++it) {
-            auto r = it.row();
-            auto p = rot * (at(m1, r) - uv1) + uv0;
-            m1.coeffRef(r, 0) = p.real();
-            m1.coeffRef(r, 1) = p.imag();
-        }
-        return;
+    // the quarter rotation taking the edge's image onto the fixed one: the nearest of the four. a short image is only
+    // as exact as the solves around it, so the match is checked against its length (the wrong rotations miss by more)
+    int best = 0;
+    for (int i = 1; i < 4; i++) if (abs(get_quater_rot(i) * dir1 - dir0) < abs(get_quater_rot(best) * dir1 - dir0)) best = i;
+    auto rot = get_quater_rot(best);
+    METRIKO_CHECK(abs(dir0) > 0 && abs(rot * dir1 - dir0) < 0.5 * abs(dir0), "failed to apply_transition (d0 {} {} d1 {} {} uv0 {} {} uv1 {} {})", dir0.real(), dir0.imag(), dir1.real(), dir1.imag(), uv0.real(), uv0.imag(), uv1.real(), uv1.imag());
+    for (SprsD::InnerIterator it(m1, 0); it; ++it) {
+        auto r = it.row();
+        auto p = rot * (at(m1, r) - uv1) + uv0;
+        m1.coeffRef(r, 0) = p.real();
+        m1.coeffRef(r, 1) = p.imag();
     }
-    METRIKO_FAIL("failed to apply_transition");
 }
 
 inline MatXd compute_tutte_parameterization(

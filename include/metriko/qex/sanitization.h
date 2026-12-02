@@ -8,8 +8,12 @@
 #ifndef METRIKO_QEX_SANITIZATION_H
 #define METRIKO_QEX_SANITIZATION_H
 #include "common.h"
+#include "metriko/common/predicates.h"
 
 namespace metriko::qex {
+    // consistent truncation of ebke et al. 2013 (sec. 4, libQEx consistent_truncation): around every vertex the first
+    // corner is truncated to the precision of its one-ring, put on the fixed point of the vertex transition, and
+    // carried to the other corners by the transitions
     inline void sanitization(
         Hmesh& mesh,
         const VecXi& matching,
@@ -21,45 +25,47 @@ namespace metriko::qex {
         VecXc heT;
         compute_trs_matrix(mesh, matching, rosyN, heR, heT);
         for (Vert v: mesh.verts) {
-            double max = 0;
-            for (Crnr cc: v.adjCrnrs()) {
-                auto uv = cfn(cc.id);
-                max = std::max(max, abs(uv.real()));
-                max = std::max(max, abs(uv.imag()));
+            double max_u = 0, max_t = 0;
+            for (Half h: v.adjHalfs()) {
+                const complex uv = cfn(h.next().crnr().id);
+                const complex t  = heT(h.id);
+                max_u = std::max({max_u, std::abs(uv.real()), std::abs(uv.imag())});
+                max_t = std::max({max_t, std::abs(t.real()), std::abs(t.imag())});
+            }
+            double max_v = max_u + max_t + 1;
+            max_v = std::pow(2., std::ceil(std::log2(max_v)) + 1);
+
+            const Half h0 = v.half();
+            complex& c0 = cfn(h0.next().crnr().id);
+            c0 = complex((c0.real() + max_v) - max_v, (c0.imag() + max_v) - max_v);
+
+            complex R = 1, T = 0;
+            for (Half h: v.adjHalfs()) {
+                if (h == h0) continue;
+                R = heR(h.twin().id) * R;
+                T = heR(h.twin().id) * T + heT(h.twin().id);
+            }
+            T = heR(h0.twin().id) * T + heT(h0.twin().id);
+            R = heR(h0.twin().id) * R;
+            const int r = std::lround(std::arg(R) / (PI / 2)) & 3;
+            if (r == 1) c0 = complex((T.real() - T.imag()) / 2, (T.real() + T.imag()) / 2);
+            if (r == 2) c0 = complex(T.real() / 2, T.imag() / 2);
+            if (r == 3) c0 = complex((T.real() + T.imag()) / 2, (T.imag() - T.real()) / 2);
+            // a cone of angle 2 pi k, k != 1, has no fixed point: it goes on its grid point (not in libQEx)
+            if (r == 0 && singular[v.id] != 0) {
+                double angle = 0;
+                for (Half h: v.adjHalfs()) {
+                    const complex c = cfn(h.next().crnr().id), n = cfn(h.prev().crnr().id), w = cfn(h.crnr().id);
+                    angle += std::arg((w - c) / (n - c));
+                }
+                if (std::lround(angle / (PI / 2)) != 4) c0 = complex(std::round(c0.real()), std::round(c0.imag()));
             }
 
-            bool init = false;
+            complex u = c0;
             for (Half h: v.adjHalfs()) {
-                if(!init) {
-                    if (singular[v.id]) {
-                        auto cc = h.next().crnr();
-                        auto uv = cfn(cc.id);
-                        cfn(cc.id) = complex(std::round(uv.real()), std::round(uv.imag()));
-                    } else {
-                        auto cc = h.next().crnr();
-                        auto uv = cfn(cc.id);
-                        double delta = std::pow(2, log2(max));
-                        complex sign((0 < uv.real()) - (uv.real() < 0), (0 < uv.imag()) - (uv.imag() < 0));
-
-                        uv = (uv + delta * sign) - delta * sign;
-                        // every coordinate within tol of an integer is that integer: a vertex near a grid point
-                        // becomes the point, otherwise the same point is found as an edge or face q-vertex in the
-                        // neighbouring faces and never pairs. a vertex near a single isoline lands exactly on it,
-                        // which the tracer passes by stepping around the vertex (pick_next_half)
-                        constexpr double tol = 1e-4;
-                        complex g = nearby_grid(uv);
-                        if (std::abs(uv.real() - g.real()) < tol) uv.real(g.real());
-                        if (std::abs(uv.imag() - g.imag()) < tol) uv.imag(g.imag());
-                        cfn(cc.id) = uv;
-                    }
-                } else {
-                    Crnr cp = h.twin().prev().crnr();
-                    Crnr cc = h.next().crnr();
-                    complex r = heR(h.twin().id);
-                    complex t = heT(h.twin().id);
-                    cfn(cc.id) = r * cfn(cp.id) + t;
-                }
-                init = true;
+                if (h == h0) continue;
+                u = heR(h.twin().id) * u + heT(h.twin().id);
+                cfn(h.next().crnr().id) = u;
             }
         }
     }

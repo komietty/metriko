@@ -9,6 +9,7 @@
 #define METRIKO_QEX_COMMON_H
 #include "metriko/hmesh/hmesh.h"
 #include "metriko/common/utilities.h"
+#include "metriko/common/predicates.h"
 
 namespace metriko::qex {
 class Qvert {
@@ -71,6 +72,8 @@ public:
     vec<Qhalf> qhalfs;
 };
 
+// the transition of every halfedge as in libQEx (extract_transition_functions): the rotation from the two images of
+// the edge (from the matching where one is degenerate), the translation rounded, the exact inverse for the twin
 inline void compute_trs_matrix(
     const Hmesh &hm,
     const VecXi &matching,
@@ -80,17 +83,22 @@ inline void compute_trs_matrix(
 ) {
     heR.resize(hm.nH);
     heT.resize(hm.nH);
-    for (Half h: hm.halfs) {
-        Crnr c1 = h.next().crnr();
-        Crnr c2 = h.twin().prev().crnr();
-        auto uv1 = c1.uv();
-        auto uv2 = c2.uv();
-        int m = (h.isCanonical() ? 1 : -1) * matching[h.edge().id];
-        m = m < 0 ? (rosyN + m % rosyN) % rosyN : m % rosyN;
-        auto r = get_quater_rot(m);
-        auto t = uv2 - r * uv1;
-        heR(h.id) = r;
-        heT(h.id) = complex(std::round(t.real()), std::round(t.imag()));
+    for (Edge e: hm.edges) {
+        Half h = e.half();
+        if (h.twin().isBoundary()) { heR(h.id) = 1; heT(h.id) = 0; heR(h.twin().id) = 1; heT(h.twin().id) = 0; continue; }
+        const complex l0 = h.cr_t().uv();        // tail of h in its face
+        const complex l1 = h.cr_h().uv();        // head of h in its face
+        const complex r0 = h.twin().cr_h().uv(); // tail of h in the twin's face
+        const complex r1 = h.twin().cr_t().uv(); // head of h in the twin's face
+        int m = l0 != l1 && r0 != r1 ? std::lround(std::arg((r1 - r0) / (l1 - l0)) / (PI / 2)) : matching[e.id];
+        m = (m % rosyN + rosyN) % rosyN;
+        const complex r  = get_quater_rot(m);
+        const complex t0 = r0 - r * l0;
+        const complex t  = complex(std::round(t0.real()), std::round(t0.imag()));
+        heR(h.id)        = r;
+        heT(h.id)        = t;
+        heR(h.twin().id) = std::conj(r);
+        heT(h.twin().id) = -(std::conj(r) * t);
     }
 }
 

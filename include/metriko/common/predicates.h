@@ -7,6 +7,7 @@
 //
 #ifndef METRIKO_PREDICATES_H
 #define METRIKO_PREDICATES_H
+#include <cmath>
 #include "typedef.h"
 
 namespace metriko {
@@ -21,6 +22,34 @@ inline double orientation(
     double acy = pa.imag() - pc.imag();
     double bcy = pb.imag() - pc.imag();
     return acx * bcy - acy * bcx;
+}
+
+// the exact sign of orientation(pa, pb, pc): a floating point filter (the error bound A of shewchuk 1997), and where
+// it cannot decide, the determinant as an exact expansion: every difference split into its rounded value and error,
+// every product into its value and error by fma, all summed by grow-expansion, the sign that of the largest term
+inline int orient2d(const complex pa, const complex pb, const complex pc) {
+    const double acx = pa.real() - pc.real(), bcx = pb.real() - pc.real();
+    const double acy = pa.imag() - pc.imag(), bcy = pb.imag() - pc.imag();
+    const double l = acx * bcy, r = acy * bcx, det = l - r;
+    const double bound = 3.3306690738754716e-16 * (std::abs(l) + std::abs(r));
+    if (det >  bound) return  1;
+    if (det < -bound) return -1;
+
+    auto two_sum  = [](double a, double b, double& x, double& y) { x = a + b; const double bv = x - a; const double av = x - bv; y = (a - av) + (b - bv); };
+    auto diff_err = [](double a, double b, double x) { const double bv = a - x; const double av = x + bv; return (a - av) + (bv - b); };
+    const double dx[4] = {acx, diff_err(pa.real(), pc.real(), acx), bcx, diff_err(pb.real(), pc.real(), bcx)};
+    const double dy[4] = {acy, diff_err(pa.imag(), pc.imag(), acy), bcy, diff_err(pb.imag(), pc.imag(), bcy)};
+    double e[32];
+    int n = 0;
+    auto grow = [&](double b) { double q = b; for (int i = 0; i < n; ++i) two_sum(q, e[i], q, e[i]); e[n++] = q; };
+    for (int i = 0; i < 2; ++i)
+    for (int j = 2; j < 4; ++j) {
+        const double p = dx[i] * dy[j], q = dy[i] * dx[j];
+        grow( p); grow( std::fma(dx[i], dy[j], -p));
+        grow(-q); grow(-std::fma(dy[i], dx[j], -q));
+    }
+    for (int i = n - 1; i >= 0; --i) if (e[i] != 0) return e[i] > 0 ? 1 : -1;
+    return 0;
 }
 
 // Todo: consider using side_distance or side_ratio

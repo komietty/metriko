@@ -10,7 +10,6 @@
 #include "quantization_basisloop.h"
 #include "quantization_weight.h"
 #include "quantization_constraint.h"
-#include "quantization_evaluation.h"
 #include "quantization_validation.h"
 #include "metriko/solver/matrix_ops.h"
 
@@ -44,159 +43,95 @@ namespace metriko {
         return arcs;
     }
 
-    // pricing: find one negative-cost cycle in the strip graph (bellman-ford
-    // with a virtual super source), or return empty when none exists. cycle
-    // cost = sum of w[teid] over its nodes, i.e. the exact energy change of
-    // applying +-1 along the loop (up to tedges hit twice, re-checked by the
-    // caller).
-    inline vec<int> find_negative_cycle(
-        const int n_thalfs,
-        const vec<StripArc>& arcs,
-        const VecXd& w
-    ) {
-        vec dist(n_thalfs, 0.);
-        vec pred(n_thalfs, -1);
-        vec mark(n_thalfs, 0);
-
-        // any cycle of the predecessor graph is a negative cycle (every
-        // relaxation strictly decreased a label), so a walk along pred that
-        // returns to a node of the same walk yields one without waiting for
-        // the n passes of bellman-ford to finish.
-        auto cycle_in_pred = [&]() -> vec<int> {
-            rg::fill(mark, 0);
-            for (int s = 0; s < n_thalfs; ++s) {
-                if (mark[s] != 0) continue;
-                int x = s;
-                while (x != -1 && mark[x] == 0) { mark[x] = s + 1; x = pred[x]; }
-                if (x == -1 || mark[x] != s + 1) continue; // ended at a root or in an older walk
-                vec cyc = {x};
-                for (int v = pred[x]; v != x; v = pred[v]) cyc.push_back(v);
-                return cyc;
-            }
-            return {};
+    // the quantization of campen et al. 2015, sec. 6: stage I adds generating vectors through zero arcs until it is
+    // valid, stage II adds or subtracts them while it stays valid (sec. 5.2) and the deviation from the ideal lengths
+    // falls. a generating vector is the circuit of least weight w+ or w- through an arc in the strip graph (sec. 6.2)
+    inline VecXd compute_quantization(const Emesh& tm, const Mgrph& mg) {
+        const int nte = (int)tm.tedges.size(), nth = (int)tm.thalfs.size();
+        VecXd R = VecXd::Zero(nte);
+        for (const Ehalf& th: tm.thalfs) if (th.id != -1) R[th.teid] = th.r;
+        vec<bool> live(nte, false);
+        for (const auto& [teid, _]: tm.live_tedges()) live[teid] = true;
+        const SeparationTest sep(tm);
+        auto weights = [&](const VecXd& x, bool minus) {
+            VecXd w = VecXd::Constant(nte, std::numeric_limits<double>::infinity());
+            for (int j = 0; j < nte; ++j) if (live[j] && !(minus && x[j] == 0)) w[j] = compute_weight(R[j], x[j], nte, minus);
+            return w;
         };
-
-        constexpr int check_every = 8;
-        for (int it = 0; it < n_thalfs; ++it) {
-            bool relaxed = false;
-            for (const auto& [fr, to, teid]: arcs) {
-                if (dist[fr] + w[teid] < dist[to] - 1e-12) {
-                    dist[to] = dist[fr] + w[teid];
-                    pred[to] = fr;
-                    relaxed = true;
+        vec<vec<std::pair<int, int>>> out(nth); // thalf -> (next thalf, its tedge)
+        for (const auto& a: build_strip_arcs(tm, thalf_sides(tm))) out[a.fr].emplace_back(a.to, a.teid);
+        vec dist(nth, std::numeric_limits<double>::infinity());
+        vec prev(nth, -1);
+        vec<int> touched;
+        auto circuit = [&](int bgn, const VecXd& w, double& cost) -> VecXd { // by dijkstra, the labels reset as touched
+            std::priority_queue<std::pair<double, int>, vec<std::pair<double, int>>, std::greater<>> pq;
+            dist[bgn] = 0;
+            touched.push_back(bgn);
+            pq.emplace(0, bgn);
+            double best = std::numeric_limits<double>::infinity();
+            int last = -1;
+            while (!pq.empty()) {
+                auto [d, u] = pq.top();
+                pq.pop();
+                if (d > dist[u] || d >= best) continue;
+                for (auto [t, teid]: out[u]) {
+                    if (!std::isfinite(w[teid])) continue;
+                    const double nd = d + w[teid];
+                    if (t == bgn) { if (nd < best) { best = nd; last = u; } continue; }
+                    if (nd < dist[t]) { if (std::isinf(dist[t])) touched.push_back(t); dist[t] = nd; prev[t] = u; pq.emplace(nd, t); }
                 }
             }
-            if (!relaxed) return {}; // converged: no negative cycle
-            if (it % check_every == check_every - 1)
-                if (auto cyc = cycle_in_pred(); !cyc.empty()) return cyc;
-        }
-        return cycle_in_pred(); // still relaxing after n passes: the pred graph must contain a cycle
-    }
-
-    inline VecXd compute_quantization(const Emesh& tm, const Mgrph& mg) {
-        const int nte = (int)tm.tedges.size();
-        VecXd R(nte);
-        for (const Ehalf& th: tm.thalfs) R[th.teid] = th.r; // both thalfs of a tedge carry its (uv) length
-        const VecXi th2side = thalf_sides(tm);
+            cost = best;
+            VecXd v;
+            if (last >= 0) {
+                v = VecXd::Zero(nte);
+                v[tm.thalfs[bgn].teid] += 1;
+                for (int u = last; u != bgn; u = prev[u]) v[tm.thalfs[u].teid] += 1;
+            }
+            for (int u: touched) { dist[u] = std::numeric_limits<double>::infinity(); prev[u] = -1; }
+            touched.clear();
+            return v;
+        };
+        auto generate = [&](int teid, const VecXd& w) { double c0, c1; VecXd v0 = circuit(2 * teid, w, c0), v1 = circuit(2 * teid + 1, w, c1); return c1 < c0 ? v1 : v0; };
 
         VecXd X = VecXd::Zero(nte);
-        MatXd C = compute_constraint(tm);
-        VecXd I = VecXd::Ones(nte);
-        SprsD G = construct_generating_vectors(tm, th2side, R, [](const Comparator& c1, const Comparator& c2) {
-                return c1.length / std::max(c1.weight, 1e-9)
-                     < c2.length / std::max(c2.weight, 1e-9);
-        });
-        auto teid2clid = cols_by_row(G); // teid -> columns of G whose loop passes it
-
-       // ----- construct first step vector ----- //
-       while ((X.array() == 0).any()) {
-           double min = 1e+9;
-           int thid = 0;
-           for (auto &th: tm.thalfs | vw::filter([&](auto &th_) { return X[th_.teid] == 0; })) {
-               auto w = compute_weight(R[th.teid], X[th.teid], nte);
-               if (w < min) { min = w; thid = th.id; }
-           }
-
-           if (auto& col_idcs = teid2clid[tm.thalfs[thid].teid]; !col_idcs.empty()) X += G.col(col_idcs.front());
-           // todo: latter code might be better to reflect my intention...
-           //const auto& ks = teid2clid[tm.thalfs[thid].teid];
-           //auto k = rg::min_element(ks, {}, [&](int k) { return G.col(k).nonZeros(); });
-           //if (k != ks.end()) X += G.col(*k);
-
-           if (compute_validation(mg, tm, X)) break;
-       }
-
-        METRIKO_CHECK((C * X).norm() < 1e-12, "first step breaks the quantization constraint");
-
-       // ----- construct second step vector ----- //
-
-        double e = (X.cwiseQuotient(R) - I).norm();
-
-        // ----- second step: exact pricing (column generation) ----- //
-        // apply negative-cost loops until none exists. the pricing searches ALL
-        // strip loops, not a precomputed basis, so the result is locally optimal
-        // w.r.t. every single-loop +-1 move.
-        auto arcs = build_strip_arcs(tm, th2side);
-        auto energy = [&](const VecXd& x) { return (x.cwiseQuotient(R) - I).norm(); };
-
-        //double e = energy(X);
-        bool improved = true;
-        for (int guard = 0; improved && guard < 100 * nte; ++guard) {
+        for (int guard = 0; guard <= nte; ++guard) { // stage I
+            int e = -1;
+            const VecXd wp = weights(X, false);
+            for (int j = 0; j < nte; ++j) if (live[j] && X[j] == 0 && (e < 0 || wp[j] < wp[e])) e = j;
+            if (e < 0) break;
+            VecXd v = generate(e, wp);
+            METRIKO_CHECK(v.size() > 0, "no generating vector through tedge {}", e);
+            X += v;
+            if (compute_validation(mg, tm, X) && sep.violation(X).empty()) break;
+        }
+        SeparationTest::Incremental inc(sep, X);
+        for (bool improved = true; improved;) { // stage II
             improved = false;
-            for (int sgn: {+1, -1}) {
-                // marginal cost of changing tedge j by sgn:
-                // ((X_j+sgn)/R_j - 1)^2 - (X_j/R_j - 1)^2
-                VecXd w(nte);
-                for (int j = 0; j < nte; ++j) {
-                    w[j] = (2. * sgn * (X[j] - R[j]) + 1.) / (R[j] * R[j]);
-                    if (sgn < 0 && X[j] < 1) w[j] = 1e18;   // keep X >= 0
-                }
-                auto cyc = find_negative_cycle(tm.thalfs.size(), arcs, w);
-                if (cyc.empty()) continue;
-
-                VecXd g = VecXd::Zero(nte);
-                for (int thid: cyc) g[tm.thalfs[thid].teid] += 1;
-                VecXd x1 = X + sgn * g;
-                double e1 = energy(x1);   // exact: a loop can hit one tedge twice
-                if (e1 < e && (x1.array() >= 0).all() && compute_validation(mg, tm, x1)) {
-                    X = x1;
-                    e = e1;
-                    improved = true;
-                }
+            const VecXd wp = weights(X, false), wm = weights(X, true);
+            vec<std::tuple<double, int, int>> cand; // weight, arc, sign
+            for (int j = 0; j < nte; ++j) {
+                if (live[j]) cand.emplace_back(wp[j], j, 1);
+                if (live[j] && std::isfinite(wm[j])) cand.emplace_back(wm[j], j, -1);
+            }
+            rg::sort(cand);
+            for (auto [_, j, sgn]: cand) {
+                const VecXd v = generate(j, sgn > 0 ? wp : wm);
+                if (v.size() == 0) continue;
+                double de = 0; // the change of the energy over the arcs v passes
+                for (int k = 0; k < nte; ++k) if (v[k] != 0 && live[k]) { const double a = X[k] / R[k] - 1, b = (X[k] + sgn * v[k]) / R[k] - 1; de += b * b - a * a; }
+                const VecXd x1 = X + sgn * v;
+                if (!(de < 0) || (x1.array() < 0).any() || !inc.valid(X, x1)) continue;
+                if (((x1.array() == 0) && (X.array() != 0)).any() && !compute_validation(mg, tm, x1)) continue;
+                inc.accept(X, x1);
+                X = x1;
+                improved = true;
+                break;
             }
         }
-
-        int counter = 0;
-        while (counter < 30) {
-            double prev_e = e;
-            vec<std::tuple<int, int, bool>> es;
-            int l = nte;
-            for (int j = 0; j < l; j++) {
-                es.emplace_back(compute_weight(R[j], X[j], l, false), j, false);
-                es.emplace_back(compute_weight(R[j], X[j], l, true),  j, true);
-            }
-            rg::sort(es.begin(), es.end(), [](auto& a, auto& b) { return std::get<0>(a) < std::get<0>(b); });
-
-            for (int j = 0; j < l * 2; j++) {
-                auto ei = std::get<1>(es[j]);
-                for (int k: teid2clid[ei]) {
-                    VecXd x1 = X + G.col(k);
-                    VecXd x2 = X - G.col(k);
-                    double n1 = (x1.cwiseQuotient(R) - I).norm();
-                    double n2 = (x2.cwiseQuotient(R) - I).norm();
-                    if (n1 <= e && compute_validation(mg, tm, x1)) { X = x1; e = n1; goto exit_loops; }
-                    if (n2 <= e && compute_validation(mg, tm, x2)) { X = x2; e = n2; goto exit_loops; }
-                }
-            }
-            exit_loops:
-            counter = prev_e == e ? counter + 1 : 0;
-        }
-
-        #if METRIKO_DEBUG
-        std::cout << "evaluation: " << e << ", norm of diff: " << (X - R).norm() << std::endl;
-        #endif
-        METRIKO_CHECK((C * X).norm() < 1e-12, "result breaks the quantization constraint");
+        METRIKO_CHECK(sep.violation(X).empty(), "the quantization does not separate the singularities");
+        METRIKO_CHECK((compute_constraint(tm) * X).norm() < 1e-12, "result breaks the quantization constraint");
         return X;
-   }
+    }
 }
 #endif
