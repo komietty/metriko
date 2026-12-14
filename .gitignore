@@ -5,6 +5,7 @@ build/
 build-test/
 build-cli/
 build-release/
+.claude/
 .idea/
 thesis/
 AGENTS.md

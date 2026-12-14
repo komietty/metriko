@@ -38,7 +38,7 @@ namespace metriko::qex {
                     } else {
                         auto cc = h.next().crnr();
                         auto uv = cfn(cc.id);
-                        double delta = std::pow(2, log2(max));
+                        double delta = std::pow(2, std::ceil(log2(max)));
                         complex sign((0 < uv.real()) - (uv.real() < 0), (0 < uv.imag()) - (uv.imag() < 0));
 
                         uv = (uv + delta * sign) - delta * sign;
