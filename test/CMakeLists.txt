@@ -13,6 +13,10 @@ add_executable(test_remesh test_remesh.cpp)
 target_link_libraries(test_remesh PRIVATE metriko)
 target_include_directories(test_remesh PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# cone indices of the smoothest field per mesh, for the thingi e2e list (see thingi/README.md)
+add_executable(singhist thingi/singhist.cpp)
+target_link_libraries(singhist PRIVATE metriko)
+
 # test settings come from test_config.json (read at configure time).
 #   { "directory": "/abs/dir",
 #     "patterns": [ { "gridscale":0.05, "vectorfield":"smoothest"|"curvature_aligned",

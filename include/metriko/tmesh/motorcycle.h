@@ -12,7 +12,7 @@
 #include "../hmesh/hmesh.h"
 #include "metriko/hmesh/hmloc.h"
 #include "metriko/hmesh/hmray.h"
-#include "metriko/hmesh/utilities.h"
+#include "metriko/hmesh/hmloc.h"
 
 namespace metriko {
 constexpr double TOLERANCE_EDGE_AB = 1e-6; // tolerance on two curvs crash close to an edge
@@ -216,10 +216,8 @@ inline void Mcurv::add_segment(const Hmesh &hm) {
     vec<std::tuple<double, double, Msgmt>> candidates;
 
     auto sgs = vw::all(mg->mcurvs) |
-               vw::filter([&](const Mcurv &c) { return c.id != id; }) |
                vw::filter([&](const Mcurv &c) { if (bgn) return hm.crnrs[mg->mports[c.id].crnr_id].vert() != hm.crnrs[mg->mports[id].crnr_id].vert(); return true; }) |
-               vw::transform([](const Mcurv &c) -> const auto& { return c.sgmts; }) |
-               vw::join |
+               vw::transform([](const Mcurv &c) -> const auto& { return c.sgmts; }) | vw::join |
                vw::filter([&](const auto &s) { return s.face_id == fid; });
 
     for (auto &s: sgs) {
@@ -303,20 +301,18 @@ inline void Mcurv::add_segment(const Hmesh &hm) {
         if (cd_bgn_snappable && snap(it->fr_nid)) { std::cout << "cd bgn snappable, fid: " << fid << std::endl; return; }
         if (cd_end_snappable && snap(it->to_nid)) { std::cout << "cd end snappable, fid: " << fid << std::endl; return; }
 
-        { // hit in middle case, or close to singular node
-            auto mn = Mnode{.jt = JunctionType::T, .loc = HmLocOnP{fid, lerp(uv0, uv3, ab)}};
-            mg->mnodes.push_back(mn);
-            auto nid = mg->mnodes.size() - 1;
+        // hit in middle case, or close to singular node
+        auto mn = Mnode{.jt = JunctionType::T, .loc = HmLocOnP{fid, lerp(uv0, uv3, ab)}};
+        mg->mnodes.push_back(mn);
+        auto nid = mg->mnodes.size() - 1;
 
-            sg.to_nid = nid;
-            sgmts.push_back(sg);
+        Msgmt s1   = *it;
+        s1.fr_nid  = nid;
+        it->to_nid = nid;
 
-            Msgmt s1   = *it;
-            s1.fr_nid  = nid;
-            it->to_nid = nid;
-
-            cv.sgmts.insert(it + 1, s1);
-        }
+        cv.sgmts.insert(it + 1, s1);
+        sg.to_nid = nid;
+        sgmts.push_back(sg);
     }
 }
 }

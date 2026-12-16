@@ -2,11 +2,13 @@
 #define METRIKO_LIB_H
 #include <expected>
 #include "hmesh/hmesh.h"
+#include "hmesh/cleanup.h"
 #include "nvec/face_rosy_field.h"
 #include "igm/parameterization.h"
 #include "quantization/quantization.h"
 #include "tmesh/emesh.h"
 #include "tmesh/emesh_validate.h"
+#include "tmesh/emesh_reembed.h"
 #include "metriko/tutte/tutte_cutting.h"
 #include "metriko/tutte/tutte_params.h"
 #include "metriko/tutte/tutte_slim.h"
@@ -24,6 +26,7 @@ constexpr double slim_rel_tol  = 1e-4;
 struct RemeshStage {
     std::unique_ptr<Hmesh> hmesh;
     std::unique_ptr<Mgrph> mgrph;
+    std::unique_ptr<Hmesh> hmesh_emb; // the mesh the t-mesh is embedded in
     std::unique_ptr<Emesh> emesh;
     std::unique_ptr<Hmesh> hmesh_cut; // the mesh with the t-mesh embedded, cut along the seam
     MatXd                  uv;        // per vertex of hmesh_cut: the slim result
@@ -48,8 +51,11 @@ inline RemeshStage compute_quadrangulation_impl(
     const bool calign = false,
     const bool refine = true
 ) {
-    auto unit = grid_unit(V, scale);
-    auto hm   = std::make_unique<Hmesh>(MatXd(V / unit), F);
+    MatXd Vc = V;
+    MatXi Fc = F;
+    cleanup_mesh(Vc, Fc);
+    auto unit = grid_unit(Vc, scale);
+    auto hm   = std::make_unique<Hmesh>(MatXd(Vc / unit), Fc);
     auto rawf = FaceRosyField(*hm, 4, calign? FieldType::CurvatureAligned : FieldType::Smoothest);
     auto seam = compute_seam(rawf);
     auto cutm = compute_cut_mesh(*hm, seam);
@@ -57,9 +63,8 @@ inline RemeshStage compute_quadrangulation_impl(
     auto extf = compute_extrinsic_field(*cmbf, 4);
 
     auto rp = RosyParameterization(*hm, *cutm, extf, cmbf->singular, cmbf->matching, seam, 4, scale);
-    rp.localInjectivity = true;
     rp.setup();
-    rp.integ();
+    METRIKO_CHECK(rp.integ(), "the integer-grid map is not locally injective");
 
     hm->cfn = VecXc(hm->nF * 3);
     for (const Face f: hm->faces) {
@@ -74,34 +79,37 @@ inline RemeshStage compute_quadrangulation_impl(
     validate_quantization(*tm, X);
     tm->set_x(X);
 
-    for (int i = 0; i < 100; ++i) {
-        for (Ehalf th0 : tm->thalfs) {
-            if (th0.id == -1 || th0.x != 0) continue;
-            const auto& th1 = th0.twin();
-            if (th0.tquad().thids(th0.side()).size() == 1) continue;
-            if (th1.tquad().thids(th1.side()).size() == 1) continue;
-            tm->collapse_thalf(th0.id);
-        }
-
-        for (const auto& [tqid, _] : tm->live_tquads())
-            if (Tqaux a; tm->collapse_tquad_prepare(tqid, a)) tm->collapse_tquad_execute(a);
-
-        if (rg::none_of(tm->thalfs, [](const Ehalf& th) { return th.id != -1 && th.x == 0; })) break;
+    ///--- embed the t-mesh into the mesh, then collapse its zero arcs on the mesh edges (lyon et al. 2019, sec. 6.1) ---///
+    vec<bool> seam0;
+    VecXi matching0;
+    VecXi singular0;
+    vec<HalfData> hdata0;
+    vec<int> parent0;
+    auto hm_emb0 = compute_embedding_cut_hmesh(*hm, *tm, seam, cmbf->matching, cmbf->singular, seam0, matching0, singular0, hdata0, &parent0);
+    // per input face the linear map of the integer-grid map
+    vec<Eigen::Matrix<double, 2, 3>> metric(hm->nF);
+    for (Face f: hm->faces) {
+        const Row3d bx = f.basisX(), by = f.basisY();
+        Eigen::Matrix2d P, U;
+        const Row3d p0 = hm->pos.row(hm->idx(f.id, 0)), p1 = hm->pos.row(hm->idx(f.id, 1)), p2 = hm->pos.row(hm->idx(f.id, 2));
+        const Row3d e1 = p1 - p0, e2 = p2 - p0; // corner j of cfn is the vertex idx(f, j)
+        P << e1.dot(bx), e2.dot(bx), e1.dot(by), e2.dot(by);
+        const complex u0 = hm->cfn(3 * f.id), u1 = hm->cfn(3 * f.id + 1), u2 = hm->cfn(3 * f.id + 2);
+        U << (u1 - u0).real(), (u2 - u0).real(), (u1 - u0).imag(), (u2 - u0).imag();
+        Eigen::Matrix<double, 2, 3> B;
+        B.row(0) = bx;
+        B.row(1) = by;
+        metric[f.id] = U * P.inverse() * B;
     }
+    tm = reembed_tmesh(hm_emb0, *tm, hdata0, seam0, matching0, singular0, &metric, &parent0);
     validate_collapse_done(*tm);
 
-    tm->collapse_tedge_snap(false);
-    tm->collapse_tedge_snap(true);
-    for (const auto& [teid, _] : tm->live_tedges()) { tm->collapse_tedge_snap_dedup(teid); }
-
-    repair_crossing_tedges(*tm);
-
-    ///--- cut the original mesh along the collapsed t-mesh ---///
+    ///--- cut the embedded mesh along the collapsed t-mesh ---///
     vec<bool> seam1;
     VecXi matching1;
     VecXi singular1;
     vec<HalfData> hdata;
-    auto hm_emb = compute_embedding_cut_hmesh(*hm, *tm, seam, cmbf->matching, cmbf->singular, seam1, matching1, singular1, hdata);
+    auto hm_emb = compute_embedding_cut_hmesh(*hm_emb0, *tm, seam0, matching0, singular0, seam1, matching1, singular1, hdata);
     auto hm_cut = compute_cut_mesh(*hm_emb, seam1);
 
     MatXd uv_ebd = compute_tutte_parameterization(*hm_emb, *tm, seam1, hdata);
@@ -128,12 +136,13 @@ inline RemeshStage compute_quadrangulation_impl(
     auto q_edges = qex::generate_q_edge(*hm_emb, matching1, q_ports);
     auto q_faces = qex::generate_q_faces(q_ports, q_edges);
     auto [q_pos, q_idx] = extract_quad_mesh(*hm, q_faces, refine);
-    auto q_val = label_quad_patches(*tm, cmbf->singular, q_faces, q_idx);
+    auto q_val = label_quad_patches(*tm, singular0, q_faces, q_idx);
     q_pos *= unit;
 
     return {
         std::move(hm),
         std::move(mg),
+        std::move(hm_emb0),
         std::move(tm),
         std::move(hm_cut),
         std::move(uv),

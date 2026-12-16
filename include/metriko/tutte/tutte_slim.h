@@ -13,6 +13,7 @@
 #include <igl/local_basis.h>
 #include <igl/polar_svd.h>
 #include "metriko/hmesh/hmesh.h"
+#include "metriko/igm/iterative_rounding/untangle.h"
 #include "metriko/solver/sparse_solver.h"
 
 namespace metriko {
@@ -20,7 +21,7 @@ namespace metriko {
 // slim (rabinovich et al. 2017) with the symmetric dirichlet energy on the mesh cut along its seam, kept seamless:
 // the copies of a vertex on the seam move together under the transitions between their charts (a rotation by a
 // multiple of 90 degrees and an integer translation), so the result stays an integer-grid map while the seam is
-// free to move. only the cones are fixed
+// free to move. only the cones are fixed, and the vertices in hold if given
 inline MatXd seamless_slim(
     const Hmesh&     hm,       // the mesh with its seam
     const Hmesh&     hc,       // hm cut along the seam: the same faces, corner by corner
@@ -28,7 +29,8 @@ inline MatXd seamless_slim(
     const VecXi&     singular, // per vertex of hm
     const MatXd&     uv0,      // per vertex of hc: a seamless map to start from
     const int        max_iter,
-    const double     rel_tol
+    const double     rel_tol,
+    const vec<bool>* hold = nullptr // per vertex of hm: kept where it is
 ) {
     const int n  = hc.nV;
     const int nf = hc.nF;
@@ -76,7 +78,7 @@ inline MatXd seamless_slim(
         if (seen[k]) continue;
         vec<int> grp = {k};
         seen[k] = true;
-        bool ok = singular[org[k]] == 0;
+        bool ok = singular[org[k]] == 0 && !(hold && (*hold)[org[k]]);
         for (size_t i = 0; i < grp.size(); ++i) {
             int a = grp[i];
             for (auto [b, r, t]: links[a]) {
@@ -127,6 +129,22 @@ inline MatXd seamless_slim(
     }}
     VecXd area;
     igl::doublearea(hc.pos, hc.idx, area);
+    // with the boundary held, every face is measured against an equilateral triangle of the mean area instead of its
+    // own shape: the faces split off and on while the t-mesh was re-embedded can be slivers in 3d, which leave the
+    // jacobians of the untangling ill conditioned
+    if (hold) {
+        const double a2 = area.mean();
+        const double sd = std::sqrt(2 * a2 / std::sqrt(3.));
+        const Eigen::Vector2d q[3] = {{0, 0}, {sd, 0}, {sd / 2, sd * std::sqrt(3.) / 2}};
+        for (int f = 0; f < nf; ++f) {
+            for (int j = 0; j < 3; ++j) {
+                const Eigen::Vector2d e = q[(j + 2) % 3] - q[(j + 1) % 3];
+                dx(f, j) = -e.y() / a2;
+                dy(f, j) =  e.x() / a2;
+            }
+            area(f) = a2;
+        }
+    }
 
     // 4: the system over the free points. its pattern is fixed: where each face adds its 6 x 6 block is found once
     SprsD K(2 * m, 2 * m);
@@ -182,6 +200,41 @@ inline MatXd seamless_slim(
     SparseLDLT<SprsD> ldlt;  // then this one
     VecXd  z  = shrink(uv0);
     MatXd  uv = expand(z);
+
+    // slim needs a start free of inverted faces. the tutte maps are one-to-one in exact arithmetic, but a narrow
+    // inlet of a patch can come out flat or inverted in floating point: such a start is first untangled by the
+    // penalty method of garanzha et al. 2021 (its energy f + lambda g of eq. (1), no alignment term), over the same
+    // free points with the same transitions
+    bool tangled = false;
+    // with the boundary held (a patch of its own), a start squeezed below the resolution the patch keeps once it is
+    // translated next to its neighbours is untangled as well
+    for (int f = 0; hold && f < nf && !tangled; ++f) tangled = jacobian(uv, f).determinant() <= 1e-6;
+    if (tangled) {
+        vec<TripD> T;
+        VecXd k0 = VecXd::Zero(4 * nf);
+        for (int f = 0; f < nf; ++f)
+        for (int j = 0; j < 3; ++j) {
+            const int k = hc.idx(f, j);
+            const double d[2] = {dx(f, j), dy(f, j)};
+            for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 2; ++c) {
+                const int row = 4 * f + r + 2 * c;
+                if (var[k] < 0) { k0(row) += uv(k, r) * d[c]; continue; }
+                const double Rk[2][2] = {{rk[k].real(), -rk[k].imag()}, {rk[k].imag(), rk[k].real()}};
+                k0(row) += (r == 0 ? tk[k].real() : tk[k].imag()) * d[c];
+                for (int i = 0; i < 2; ++i) T.emplace_back(row, 2 * var[k] + i, Rk[r][i] * d[c]);
+            }
+        }
+        Untangle ut;
+        ut.K.resize(4 * nf, 2 * m);
+        ut.K.setFromTriplets(T.begin(), T.end());
+        ut.k0     = k0;
+        ut.vol    = area / 2;
+        ut.lambda = 1;
+        ut.mu     = 0;
+        METRIKO_CHECK(ut.solve(z, 2000), "the tutte map could not be untangled");
+        uv = expand(z);
+    }
     double e  = energy(uv);
     int    small = 0;
 
