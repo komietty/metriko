@@ -50,12 +50,24 @@ namespace metriko {
                 Row2d d2 = c - a;
                 if (d1.x() * d2.y() - d1.y() * d2.x() <= 0) return false;
             }
+            // no branch point: the corner angles at a vertex sum to its cone angle, 2 pi minus a quarter turn per index
+            VecXd sum = VecXd::Zero(raw.nV);
+            for (int f = 0; f < cut.nF; ++f) for (int j = 0; j < 3; ++j) {
+                auto c = [&](int k) { const int v = cut.idx(f, (j + k) % 3); return complex(nfn_(v, 0), nfn_(v, 1)); };
+                sum(raw.idx(f, j)) += std::arg((c(2) - c(0)) / (c(1) - c(0)));
+            }
+            for (int v = 0; v < raw.nV; ++v)
+                if (!raw.verts[v].isBoundary() && std::abs(sum(v) - (2 * PI - singlars(v) * PI / 2)) > PI / 4) return false;
             return true;
         };
 
         auto W = SprsD(raw.faceArea.replicate(1, 2 * N).transpose().reshaped().asDiagonal());
         auto l = (cut.pos.colwise().maxCoeff() - cut.pos.colwise().minCoeff()).norm() * gridscale / avg_norm(ext, 3, N, cut.nF);
-        auto s = iterative_rounding(fixedIdcs, fixedVals, W, singularIdcs, integerIdcs, l, Cfull, G2 * fullx2Nfunc, N, n, cut.nF, seamless, roundSeams, locInj, rawF2.reshaped<Eigen::RowMajor>().transpose(), locally_injectivity_check, fullx);
+
+        MatXc cp(cut.nF, 3); // per face its corners in the face basis, in half order
+        for (Face f: cut.faces) { int j = 0; for (Half h: f.adjHalfs()) cp(f.id, j++) = f.to_local(h.tail().pos()); }
+
+        auto s = iterative_rounding(fixedIdcs, fixedVals, W, singularIdcs, integerIdcs, l, Cfull, G2 * fullx2Nfunc, N, n, cut.nF, seamless, roundSeams, locInj, rawF2.reshaped<Eigen::RowMajor>().transpose(), cp, isLI, fullx);
 
         VecXd NF = fullx2Nfunc * fullx;
         nfn = NF.reshaped<Eigen::RowMajor>(cut.nV, N);

@@ -15,8 +15,7 @@
 #include "injective_barrier.h"
 #include "iter_rounding_init.h"
 #include "iter_rounding_loop.h"
-#include "convex_orientation.h"
-#include "untangle.h"
+#include "iter_rounding_locinj.h"
 
 namespace metriko {
 class CholeskyWrapper {
@@ -137,10 +136,7 @@ public:
         //----- Naive Solution -----//
         if (!seamless && !locInj) { fullx = ni.x0; return true; }
 
-        if (!seamless) {
-            // Either it doesn't need loc_inj or it is already loc_inj (because post_iteration has loc_inj check)
-            if (!locInj || ni.post_iteration(ni.XF_Small)) { fullx = ni.x0; return true; }
-        }
+        if (!seamless) return integrate_locinj(ni, fixedIdcs, fixedVals, weightMatrix, length, field, crnrP, N, nF, iter_cb, fullx);
 
         isLM.init(&llt_ni, &ni, &dd_ni);
         isLM.solve();
