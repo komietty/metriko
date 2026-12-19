@@ -71,7 +71,7 @@ inline void convex_orientation(const MatXc& ref, SprsD& L, VecXd& rhs) {
     rhs = eps * Eigen::Map<VecXd>(r.data(), r.size());
 }
 
-// the locally injective map closest to the field, without translational seamlessness. false if none is found
+// the locally injective map closest to the field under the pinned values. false if none is found
 inline bool integrate_locinj(
     const NaiveIntegration& ni,
     const VecXi& fixedIdcs,
@@ -83,6 +83,7 @@ inline bool integrate_locinj(
     const int N,
     const int nF,
     const std::function<bool(const VecXd& x)>& iter_cb,
+    const bool untangle, // fall back to untangling when the conditions (4) fail
     VecXd& fullx
 ) {
     // bommes et al. 2013, sec. 3.1 and step 1 of sec. 3.4: the poisson energy minimized under the conservative
@@ -92,6 +93,7 @@ inline bool integrate_locinj(
     igl::slice(ni.UFull, fixedIdcs, 1, constMat);
     VecXd xp;
     SprsD Z = sparse_null_space(constMat, fixedVals, xp);
+    if ((constMat * xp - fixedVals).cwiseAbs().maxCoeff() > 1e-6) return false; // contradicting pins
     SprsD E = ni.X2F.transpose() * Wn * ni.X2F * length;
     VecXd f = ni.X2F.transpose() * Wn * field;
     SprsD H = (Z.transpose() * E * Z).pruned();
@@ -126,10 +128,10 @@ inline bool integrate_locinj(
     SprsD A = (L * K).pruned();
     VecXd b = rhs - L * k0;
 
-    // the poisson solution, written in w. it satisfies the pinned values, so Z w = XSmall - xp has an exact
-    // solution, here by the normal equations of the full column rank Z
-    Eigen::SimplicialLLT<SprsD> llt0(SprsD(Z.transpose() * Z));
-    VecXd w0 = llt0.solve(Z.transpose() * (ni.XF_Small.head(ni.UFull.cols()) - xp));
+    // the poisson solution under the pinned values
+    Eigen::SimplicialLLT<SprsD> llt(H);
+    if (llt.info() != Eigen::Success) return false;
+    VecXd w0 = llt.solve(-g);
     VecXd w = w0;
 
     // sec. 3.4, lazy constraints: start without conditions (4); while an inactive one is violated, add every
@@ -151,6 +153,7 @@ inline bool integrate_locinj(
     fullx = ni.UFull * (xp + Z * w);
 
     if (ok && iter_cb(fullx)) return true;
+    if (!untangle) return false;
 
     // the conditions (4) are a conservative convexification around the field: they can exclude maps that do
     // exist (campen et al. 2019). failing them, the poisson solution is untangled instead by the penalty

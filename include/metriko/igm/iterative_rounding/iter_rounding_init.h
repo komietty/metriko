@@ -12,78 +12,24 @@
 #include <igl/slice.h>
 #include <igl/speye.h>
 #include <igl/unique.h>
-#include "iter_rounding_common.h"
+#include "metriko/common/typedef.h"
+#include "metriko/solver/matrix_ops.h"
 
 namespace metriko {
-    struct NaiveIntegration : Integration {
-        const VecXi& fixedIdcs;
-        const VecXd& fixedVals;
+    struct NaiveIntegration {
         SprsD UFull; // parmMat * URaw.
-        SprsD UExt;  // direct sum of UFull and rawF2. Just pass through rawF2.
-        VecXd XF_Small;
+        SprsD X2F;   // convert x to the field with parameter length
         VecXd x0;
-        std::function<bool(const VecXd &x)> iter_cb;
-
-        void initial_solution(VecXd &xf_) const { xf_ = XF_Small; }
-
-        bool post_iteration(const VecXd &xf_) const { return iter_cb((UExt * xf_).head(x0.size())); }
-
-        void prepare_jacobian_component() {
-            const int l1 = F2.size();
-            const int l2 = UExt.rows();
-            const int l3 = fixedIdcs.size();
-
-            vec<TripD> T;
-
-            for (const auto& [r, c, v]: nonzeros(G2)) T.emplace_back(r, c, -length * v);
-            for (int i = 0; i < l1; i++) T.emplace_back(i, G2.cols() + i, 1.);
-            gInteg = sparse(G2.rows(), G2.cols() + l1, T);
-
-            T.clear();
-            for (int i = 0; i < l1; i++) T.emplace_back(i, x0.size() + i, 1.);
-            gClose = sparse(l1, l2, T);
-
-            T.clear();
-            for (int i = 0; i < l3; i++) T.emplace_back(i, fixedIdcs(i), 1.);
-            gConst = sparse(l3, l2, T);
-
-            gInteg = gInteg * UExt * wInteg;
-            gClose = gClose * UExt * wClose;
-            gConst = gConst * UExt * wConst;
-        }
-
-        void objective_jacobian(const VecXd &xf_, VecXd &E, SprsD &J, const bool updateJ) {
-            const VecXd xf = UExt * xf_; // here UExt...
-            const VecXd x = xf.head(x0.size());
-            const VecXd f = xf.tail(F2.size());
-            const VecXd fInteg = f - length * G2 * x;
-            const VecXd fClose = f - F2;
-            //const VecXd fInteg = F2 - length * G2 * xCurr;
-            //const VecXd fClose = VecXd::Zero(F2.size());
-            VecXd fConst(fixedIdcs.size());
-            for (int i = 0; i < fixedIdcs.size(); i++)
-                fConst(i) = x(fixedIdcs(i)) - fixedVals(i);
-            compute_jacobian(f, fInteg, fClose, fConst, updateJ, E, J, false);
-        }
 
         NaiveIntegration(
-            const SprsD &G2_,
+            const SprsD &G2,
             const SprsD &Cfull,
-            const VecXd &F2_,
+            const VecXd &F2,
             const VecXi &fixedIdcs,
             const VecXd &fixedVals,
             const SprsD &weightMatrix, // per face weight of the poisson energy, repeated over the 2N rows of the face
-            const double length_,
-            const bool locinj_,
-            const int N,
-            const int n,
-            std::function<bool(const VecXd &x)> iter_cb,
-            InjectiveBarrier *barrier
-        ): Integration(G2_, F2_, N, n, locinj_, length_, 10e3, 10e3, 1, 1e-4, barrier),
-           fixedIdcs(fixedIdcs),
-           fixedVals(fixedVals),
-           iter_cb(iter_cb)
-        {
+            const double length
+        ) {
             //----- Generating naive poisson solution -----
             // Compute poisson eq. so that the gradient of enegy function equal to zero.
             // Conceptually it computes uv to follow the given nvec with the constraint.
@@ -130,24 +76,6 @@ namespace metriko {
             }
 
             x0 = UFull * XSmall;
-            XF_Small.resize(XSmall.size() + F2.size());
-            XF_Small << XSmall, F2;
-
-            vec<TripD> ueT;
-            for (const auto& [r, c, v]: nonzeros(UFull)) ueT.emplace_back(r, c, v);
-
-            for (int k = 0; k < F2.size(); k++)
-                ueT.emplace_back(UFull.rows() + k, UFull.cols() + k, 1.);
-
-            UExt = sparse(UFull.rows() + F2.size(), UFull.cols() + F2.size(), ueT);
-
-            VecXd E_;
-            SprsD J_;
-            objective_jacobian(XF_Small, E_, J_, false);
-            ESize = E_.size();
-            xSize = UExt.cols();
-
-            prepare_jacobian_component();
         }
     };
 }
