@@ -29,13 +29,16 @@ struct FaceRosyField  {
     VecXc compressed;
     VecXi matching;
     VecXi singular;
+    VecXd rotation; // signed rotation of matched directions from face0 to face1 relative to parallel transport
 
     FaceRosyField(const Hmesh &m, const int nRosy): mesh(m), rosyN(nRosy) { }
     // guidanceSmooth: how far the per-face curvature estimate is diffused before it is used as
     // alignment guidance, in mean face areas (the radius is roughly its square root in mean
     // edge lengths). 0 keeps the raw per-face estimate
-    FaceRosyField(const Hmesh &m, const int nRosy, FieldType type, double guidanceSmooth = 4.): mesh(m), rosyN(nRosy) {
-        SprsC L = connectionLaplacian();
+    // turn optionally adjusts transport from face0 to face1 on each edge, e.g. to diffuse curvature.
+    FaceRosyField(const Hmesh &m, const int nRosy, FieldType type, double guidanceSmooth = 4., const VecXd &turn = {})
+        : mesh(m), rosyN(nRosy) {
+        SprsC L = connectionLaplacian(turn);
         SprsC M = SprsC(mesh.faceArea.cast<complex>().asDiagonal());
         switch (type) {
         case FieldType::Smoothest: {
@@ -102,10 +105,11 @@ struct FaceRosyField  {
                 field(f.id, i) = pow(std::polar(1., std::arg(compressed(f.id))), 1. / rosyN) * pow(r, i);
             }
         }
-        computeMatching(MatchingType::Principal);
+        computeMatching(MatchingType::Principal, turn);
     }
 
-    SprsC connectionLaplacian() const {
+    SprsC connectionLaplacian(const VecXd &turn = {}) const {
+        METRIKO_CHECK(!turn.size() || turn.size() == mesh.nE, "expected one transport angle per edge");
         SprsC S(mesh.nF, mesh.nF);
         SprsC I(mesh.nF, mesh.nF);
         VecXc transport(mesh.nH);
@@ -117,6 +121,7 @@ struct FaceRosyField  {
             auto v1 = std::polar(1., h1.farg());
             auto v2 = std::polar(1., h2.farg());
             auto r = -v2 / v1;
+            if (turn.size()) r *= std::polar(1., turn(e.id));
             transport[h1.id] = r;
             transport[h2.id] = complex(1, 0) / r;
         }
@@ -171,21 +176,25 @@ private:
         }
     }
 
-    void computeMatching(const MatchingType type) {
+    void computeMatching(const MatchingType type, const VecXd &turn) {
         computeConnection();
         matching = VecXi::Constant(mesh.nE, -1);
         VecXd effort = VecXd::Zero(mesh.nE);
         switch (type) {
-            case MatchingType::Principal: { pMatching(effort); break; }
+            case MatchingType::Principal: { pMatching(effort, turn); break; }
             case MatchingType::Curl:      { cMatching(effort); break; }
             default: { break; }
         }
+        // Restore the geometric transport before summing rotations around a vertex.
+        if (turn.size()) effort += rosyN * turn;
+        rotation = effort / rosyN;
         computeSingular(effort);
     }
 
-    void pMatching(VecXd &effort) {
+    void pMatching(VecXd &effort, const VecXd &turn) {
         for (auto e: mesh.edges | vw::filter([](auto e_) { return !e_.isBoundary(); })) {
             auto conn = connection[e.id];
+            if (turn.size()) conn *= std::polar(1., turn(e.id));
             auto minRot = 1000.;
             auto offset = 0;
             complex coef(1, 0);

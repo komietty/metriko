@@ -72,6 +72,7 @@ inline void convex_orientation(const MatXc& ref, SprsD& L, VecXd& rhs) {
 }
 
 // the locally injective map closest to the field under the pinned values. false if none is found
+template<bool continuous = false>
 inline bool integrate_locinj(
     const NaiveIntegration& ni,
     const VecXi& fixedIdcs,
@@ -83,8 +84,9 @@ inline bool integrate_locinj(
     const int N,
     const int nF,
     const std::function<bool(const VecXd& x)>& iter_cb,
-    const bool untangle, // fall back to untangling when the conditions (4) fail
-    VecXd& fullx
+    const bool untangle, // iterative rounding falls back immediately, continuous maps retry in a separate pass
+    VecXd& fullx,
+    const VecXd& turn = {} // optional per-face rotation of the reference gradients
 ) {
     // bommes et al. 2013, sec. 3.1 and step 1 of sec. 3.4: the poisson energy minimized under the conservative
     // convex orientation constraints (4), with the reference triangles given by the field. x = UFull (xp + Z w)
@@ -109,6 +111,7 @@ inline bool integrate_locinj(
         Tm << field(2 * N * t + 0), field(2 * N * t + 1),
               field(2 * N * t + 2), field(2 * N * t + 3);
         Tm /= length;
+        if (turn.size()) Tm = Tm * Eigen::Rotation2Dd(-turn(t)).toRotationMatrix();
         Mat2d Ti = Tm.inverse();
         for (int r = 0; r < 2; ++r)
         for (int c = 0; c < 2; ++c)
@@ -129,17 +132,18 @@ inline bool integrate_locinj(
     VecXd b = rhs - L * k0;
 
     // the poisson solution under the pinned values
-    Eigen::SimplicialLLT<SprsD> llt(H);
+    std::conditional_t<continuous, SparseLLT<SprsD>, Eigen::SimplicialLLT<SprsD>> llt(H);
     if (llt.info() != Eigen::Success) return false;
     VecXd w0 = llt.solve(-g);
+    if (!w0.allFinite()) return false;
     VecXd w = w0;
 
     // sec. 3.4, lazy constraints: start without conditions (4); while an inactive one is violated, add every
     // inactive one whose normalized value is below 0.5 and solve again
     vec active(A.rows(), false);
     int nActive = 0;
-    bool ok = true;
-    for (;;) {
+    bool ok = !(continuous && untangle);
+    while (ok) {
         VecXd r = A * w - b;
         bool violated = false;
         for (int i = 0; i < r.size(); ++i) if (!active[i] && r(i) < 0) violated = true;
@@ -148,7 +152,7 @@ inline bool integrate_locinj(
         for (int i = 0;        i < r.size(); ++i) if (!active[i] && r(i) < 0.5) { active[i] = true; ++nActive; }
         for (int i = 0, k = 0; i < r.size(); ++i) if (active[i]) T.emplace_back(k++, i, 1.);
         SprsD S = sparse(nActive, A.rows(), T);
-        if (!solve_convex_qp(H, g, SprsD(S * A), VecXd(S * b), w)) { ok = false; break; }
+        ok = solve_convex_qp<continuous>(H, g, SprsD(S * A), VecXd(S * b), w);
     }
     fullx = ni.UFull * (xp + Z * w);
 

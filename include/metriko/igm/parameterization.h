@@ -64,6 +64,8 @@ namespace metriko {
 
         void setup();
         bool integ();
+        // Assemble the shared Poisson problem and unpack a solver's result into corner values.
+        template<class Solve> bool integrate(Solve solve);
 
     private:
         void compute_he2transidx();

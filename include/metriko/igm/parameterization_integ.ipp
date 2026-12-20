@@ -8,28 +8,31 @@
 #pragma once
 namespace metriko {
     inline bool RosyParameterization::integ() {
+        return integrate([&](const SprsD& W, double length, const SprsD& C, const SprsD& G,
+                             const VecXd& field, const MatXc& corners, const auto& isLI) {
+            return iterative_rounding(fixedIdcs, fixedVals, W, singularIdcs, integerIdcs, length, C, G,
+                                      N, n, cut.nF, seamless, roundSeams, locInj, field, corners, isLI, fullx);
+        });
+    }
+
+    template<class Solve>
+    inline bool RosyParameterization::integrate(Solve solve) {
         SprsD fullx2Nfunc = vtrans2cut * uncompress;
         SprsD Cfull = constraint * uncompress;
         reduce_to_linearly_independent(Cfull);
 
         //---- generating G: the matrix for generating a vector field from uv -----
-        vec<TripD> eT;
         vec<TripD> iT;
         for (Face f: cut.faces) {
         for (Half h: f.adjHalfs()) {
             Row3d g = f.normal().cross(h.next().vec()) / (f.area() * 2);
             for (int k = 0; k < N; k++) {
                 int c  = N * h.tail().id + k;
-                int er = 3 * N * f.id + k * 3;
                 int ir = 2 * N * f.id + k * 2;
-                eT.emplace_back(er + 0, c, g.x());
-                eT.emplace_back(er + 1, c, g.y());
-                eT.emplace_back(er + 2, c, g.z());
                 iT.emplace_back(ir + 0, c, g.dot(f.basisX()));
                 iT.emplace_back(ir + 1, c, g.dot(f.basisY()));
             }
         }}
-        SprsD G3 = sparse(3 * N * cut.nF, N * cut.nV, eT);
         SprsD G2 = sparse(2 * N * cut.nF, N * cut.nV, iT);
 
         MatXd rawF2(cut.nF, 2 * N);
@@ -38,7 +41,7 @@ namespace metriko {
                                           ext.middleCols(3 * i, 3).cwiseProduct(cut.faceBasisY).rowwise().sum();
 
         auto isLI = [&](const VecXd &X) {
-            if (!locInj) return false;
+            if (!locInj || !X.allFinite()) return false;
             const VecXd NF = fullx2Nfunc * X;
             const MatXd nfn_ = NF.reshaped<Eigen::RowMajor>(cut.nV, N);
             for (Face f: cut.faces) {
@@ -67,7 +70,8 @@ namespace metriko {
         MatXc cp(cut.nF, 3); // per face its corners in the face basis, in half order
         for (Face f: cut.faces) { int j = 0; for (Half h: f.adjHalfs()) cp(f.id, j++) = f.to_local(h.tail().pos()); }
 
-        auto s = iterative_rounding(fixedIdcs, fixedVals, W, singularIdcs, integerIdcs, l, Cfull, G2 * fullx2Nfunc, N, n, cut.nF, seamless, roundSeams, locInj, rawF2.reshaped<Eigen::RowMajor>().transpose(), cp, isLI, fullx);
+        const bool s = solve(W, l, Cfull, G2 * fullx2Nfunc, rawF2.reshaped<Eigen::RowMajor>().transpose(), cp, isLI);
+        if (!s && fullx.size() == 0) return false;
 
         VecXd NF = fullx2Nfunc * fullx;
         nfn = NF.reshaped<Eigen::RowMajor>(cut.nV, N);

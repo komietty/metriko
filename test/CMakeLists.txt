@@ -8,6 +8,10 @@ set(CMAKE_CXX_FLAGS_DEBUG "-O2 -g")
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/.. "metriko")
 enable_testing()
 
+add_executable(test_seamless test_seamless.cpp)
+target_link_libraries(test_seamless PRIVATE metriko)
+add_test(NAME igm.seamless COMMAND test_seamless)
+
 # end-to-end smoke test through quad extraction (lib.h)
 add_executable(test_remesh test_remesh.cpp)
 target_link_libraries(test_remesh PRIVATE metriko)

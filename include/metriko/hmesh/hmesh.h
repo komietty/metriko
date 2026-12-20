@@ -552,7 +552,7 @@ inline Hmesh::Hmesh(
         for (Half h: f.adjHalfs()) {
             Row3d v1 = h.vec().normalized();
             Row3d v2 = h.prev().vec().normalized();
-            if ((v1 - f.basisX()).norm() > 1e-10) sum += acos(v1.dot(v2));
+            if ((v1 - f.basisX()).norm() > 1e-10) sum += acos(std::clamp(v1.dot(v2), -1., 1.));
             heArgOnFace[h.id] = sum;
         }
     }
@@ -624,7 +624,7 @@ inline Hmesh::Hmesh(
             heArgOnVert[h.id] = sum;
             Row3d v1 = h.vec().normalized();
             Row3d v2 = h.prev().twin().vec().normalized();
-            sum += acos(v1.dot(v2));
+            sum += acos(std::clamp(v1.dot(v2), -1., 1.));
         }
         angleDefect[v.id] = v.isBoundary() ? PI - sum : TwoPI - sum;
         for (Half h: v.adjHalfs()) heArgOnVert[h.id] *= TwoPI / sum;

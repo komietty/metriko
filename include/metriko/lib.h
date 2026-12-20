@@ -5,6 +5,7 @@
 #include "hmesh/cleanup.h"
 #include "nvec/face_rosy_field.h"
 #include "igm/parameterization.h"
+#include "igm/seamless.h"
 #include "quantization/quantization.h"
 #include "tmesh/emesh.h"
 #include "tmesh/emesh_validate.h"

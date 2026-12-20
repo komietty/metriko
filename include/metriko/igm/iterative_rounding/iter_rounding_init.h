@@ -21,6 +21,10 @@ namespace metriko {
         SprsD X2F;   // convert x to the field with parameter length
         VecXd x0;
 
+        // The continuous solver computes its own Poisson solution after pinning the gauge.
+        NaiveIntegration(const SprsD& G2, SprsD basis)
+            : UFull(std::move(basis)), X2F((G2 * UFull).pruned()) {}
+
         NaiveIntegration(
             const SprsD &G2,
             const SprsD &Cfull,
@@ -29,7 +33,7 @@ namespace metriko {
             const VecXd &fixedVals,
             const SprsD &weightMatrix, // per face weight of the poisson energy, repeated over the 2N rows of the face
             const double length
-        ) {
+        ) : NaiveIntegration(G2, sparse_null_space(Cfull)) {
             //----- Generating naive poisson solution -----
             // Compute poisson eq. so that the gradient of enegy function equal to zero.
             // Conceptually it computes uv to follow the given nvec with the constraint.
@@ -37,8 +41,6 @@ namespace metriko {
             // if isometricity is not important, then the solver below might have room for optimization
             // e.g. consider only the conformality... use conformal optimization
 
-            UFull = sparse_null_space(Cfull);
-            X2F = (G2 * UFull).pruned();
             SprsD E = X2F.transpose() * weightMatrix * X2F * length;
             VecXd f = X2F.transpose() * weightMatrix * F2;
             SprsD constMat(fixedIdcs.size(), UFull.cols());

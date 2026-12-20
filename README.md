@@ -22,7 +22,9 @@ Metriko implements the Quantized Global Parameterization (QGP) algorithm, provid
 8. Every quad labelled with the T-mesh patch it lies in
 
 ## Usage
-Meshes with boundaries are currently not supported (planned). Metriko is header-only. It depends on [libigl](https://libigl.github.io/) (core only, which brings Eigen); if [SuiteSparse](https://github.com/DrTimothyAldenDavis/SuiteSparse) and OpenMP are found by CMake they are used automatically and the linear solves get significantly faster than with Eigen alone. The usage is simple: the library offers a single function "compute_quadrangulation".
+Metriko is header-only and supports closed meshes. It depends on [libigl](https://libigl.github.io/) (core only, which brings Eigen). CMake uses [SuiteSparse](https://github.com/DrTimothyAldenDavis/SuiteSparse) and OpenMP when available to speed up the linear solves.
+
+### Quad meshing
 
 ```cpp
 #include "metriko/lib.h"
@@ -35,13 +37,30 @@ res->idx; // quad faces
 res->val; // patch index of each quad
 ```
 
+### Seamless integer grid maps
+
+`compute_seamless_map` takes a single closed, consistently oriented triangle manifold. Each requested grid width is a fraction of the bounding-box diagonal. The default widths are 0.02, 0.05 and 0.08.
+
+```cpp
+#include "metriko/igm/seamless.h"
+
+auto map = metriko::compute_seamless_map(V, F, {0.08, 0.05, 0.02});
+if (!map) throw std::runtime_error(map.error());
+const auto& grid = map->grids.at(0.08);
+auto uv = grid.uv[3 * f + j];  // corner j of triangle f in map->idx
+```
+
+All widths share a continuous map and a common subdivision. Use `map->pos` and `map->idx` for rendering. Cleanup can change the input surface and subdivision adds vertices. Each result has positive UV triangle areas, integer singularity coordinates and seams related by quarter turns and integer translations. If any requested width fails validation, the call returns an error.
+
+`grid.areaRatio` gives the total UV area divided by the target cell count (surface area divided by squared grid width). When the grid is too dense, the solver adjusts the target edge lengths up to three times and keeps the valid grid closest to the target. A value of 1 means the cell count matches. Complex topology can force higher densities.
+
 ### Demo
-The demo in `example/` shows the input and the quads coloured by patch ([polyscope](https://polyscope.run/), as a submodule).
+The demo in `example/` displays the seamless grid with [Polyscope](https://polyscope.run/). Append `nogui` to print the timing and area ratio without opening a window.
 ```
 git submodule update --init --recursive
 cmake -S example -B example/build
 cmake --build example/build --target example
-./example/build/example example/models/fertility.obj 0.01
+./example/build/example example/models/fertility.obj 0.08
 ```
 
 ## Benchmark
@@ -65,6 +84,7 @@ Wall time of `compute_quadrangulation`, including the quad relaxation. Apple M5,
 - Bommes et al. [Mixed-integer quadrangulation](https://doi.org/10.1145/1531326.1531383). SIGGRAPH 2009.
 - Bommes et al. [Integer-grid maps for reliable quad meshing](https://doi.org/10.1145/2461912.2462014). SIGGRAPH 2013.
 - Campen et al. [Quantized global parametrization](https://doi.org/10.1145/2816795.2818140). SIGGRAPH Asia 2015.
+- Coudert-Osmont et al. [Quad Mesh Quantization Without a T-Mesh](https://diglib.eg.org/items/54f4c3f5-6d71-406f-b738-884192b8b4d6). 2024.
 - Ebke et al. [QEx: Robust quad mesh extraction](https://doi.org/10.1145/2508363.2508372). SIGGRAPH Asia 2013.
 - Eppstein et al. [Motorcycle graphs: canonical quad mesh partitioning](https://doi.org/10.1111/j.1467-8659.2008.01288.x). SGP 2008.
 - Knöppel et al. [Globally optimal direction fields](https://doi.org/10.1145/2461912.2462005). SIGGRAPH 2013.

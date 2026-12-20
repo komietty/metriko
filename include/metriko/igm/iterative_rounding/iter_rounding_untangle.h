@@ -84,7 +84,7 @@ struct Untangle {
     }
 
     // alg. 1 lines 7-8: a newton step with a line search. returns F before and after
-    std::pair<double, double> newton_step(VecXd& w, VecXd& a, const double eps, Eigen::SimplicialLLT<SprsD>& llt, bool& analyzed) const {
+    std::pair<double, double> newton_step(VecXd& w, VecXd& a, const double eps, auto& llt, bool& analyzed) const {
         SprsD H;
         VecXd g;
         auto F0 = compute_hessian(a, eps, H, g);
@@ -108,10 +108,10 @@ struct Untangle {
     }
 
     // alg. 1: true once no face is inverted and the energy has settled, after polish steps on eq. (1)
-    bool solve(VecXd& w, const int max_iter, const int polish = 0) const {
-        Eigen::SimplicialLLT<SprsD> llt;
+    template<class LLT = Eigen::SimplicialLLT<SprsD>>
+    bool solve(VecXd& w, const int max_iter, const int polish = 0, double eps = 1) const { // eps = 1: sec. 2.3
+        LLT llt;
         bool analyzed = false;
-        double eps = 1; // sec. 2.3
         VecXd a = K * w + k0;
         double Fp = eval(a, eps, nullptr, nullptr); // for alg. 1 line 11
 
