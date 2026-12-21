@@ -180,7 +180,8 @@ inline void split_degenerate_faces(
     vec<EdgeSplits>& h_aux,
     const vec<vec<int>>& sides,
     vec<Row3d>& vpos,
-    vec<Row3i>& tris
+    vec<Row3i>& tris,
+    vec<int>& par   // tri -> the face of hm it lies in
 ) {
     std::set<std::pair<int, int>> sg_set;
     for (auto& s: sgs) sg_set.insert(std::minmax(s.i0, s.i1));
@@ -211,9 +212,8 @@ inline void split_degenerate_faces(
     for (int i = 0; i < tris.size(); ++i) index(i);
 
     for (bool again = true; std::exchange(again, false);) {
-        // split edge j of triangle i (and the neighbor across it) at the midpoint.
-        // s: the side the degeneracy is on; rejected when the neighbor's opposite
-        // vertex is also on it (the split would not resolve anything)
+        // split edge j of triangle i (and the neighbor across it) at the midpoint: a dividing edge (floater 2003)
+        // is split always, which leaves the tutte map of the patch one-to-one
         auto split_at = [&](int i, int j, int s) -> bool {
             int a = tris[i][j];
             int b = tris[i][(j + 1) % 3];
@@ -221,7 +221,6 @@ inline void split_degenerate_faces(
             if (sg_set.contains(std::minmax(a, b))) return false;
             int k = tri_of.at({b, a});
             int d = tris[k][0] + tris[k][1] + tris[k][2] - a - b;
-            if (is_on_side(sides, d, s)) return false;
             int m = vpos.size();
 
             if (auto it = sm_info.find(std::minmax(a, b)); it != sm_info.end()) {
@@ -243,6 +242,8 @@ inline void split_degenerate_faces(
             tris[k] = {b, m, d};
             tris.emplace_back(m, b, c);
             tris.emplace_back(m, a, d);
+            par.push_back(par[i]);
+            par.push_back(par[k]);
             for (int t: { i, k, (int)tris.size() - 2, (int)tris.size() - 1 }) index(t);
             vpos.emplace_back(mid);
             return true;
@@ -275,7 +276,8 @@ inline std::unique_ptr<Hmesh> compute_embedding_cut_hmesh(
           vec<bool>& seam1,
           VecXi& matching1,
           VecXi& singular1,
-    vec<HalfData>& data
+    vec<HalfData>& data,
+    vec<int>* parent = nullptr // out: face -> the face of hm it lies in
 ) {
     std::map<int, vec<Row2i>> cuts; // face id -> segment endpoints
 
@@ -351,15 +353,18 @@ inline std::unique_ptr<Hmesh> compute_embedding_cut_hmesh(
     }
 
     vec<Row3i> tris;
+    vec<int> par;
     for (Face f: hm.faces) {
         const auto it    = cuts.find(f.id);
         const bool cut   = it != cuts.end();
         const bool split = rg::any_of(f.halfs(), [&](Half h) { return !auxs[h.id].empty(); });
         if (!cut && !split) { auto [a, b, c] = f.verts(); tris.emplace_back(a.id, b.id, c.id); }
         else face_cutting(f, cut ? it->second : vec<Row2i>{}, auxs, sides, vpos, tris);
+        par.resize(tris.size(), f.id);
     }
 
-    split_degenerate_faces(hm, seam0, sgms, auxs, sides, vpos, tris);
+    split_degenerate_faces(hm, seam0, sgms, auxs, sides, vpos, tris, par);
+    if (parent) *parent = par;
 
     MatXd vert_info = Eigen::Map<MatX3d>(vpos[0].data(), vpos.size(), 3);
     MatXi face_info = Eigen::Map<MatX3i>(tris[0].data(), tris.size(), 3);
